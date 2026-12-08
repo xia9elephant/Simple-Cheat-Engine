@@ -1,0 +1,53 @@
+# Git internals
+.git/
+
+# Build directories
+build/
+build-*/
+out/
+bin/
+obj/
+CMakeFiles/
+cmake-build-*/
+release/
+dist/
+
+# Visual Studio / VS Code
+.vs/
+.vscode/
+*.sln
+*.vcxproj
+*.vcxproj.*
+*.user
+*.suo
+*.VC.db
+*.VC.VC.opendb
+
+# CMake generated files
+CMakeCache.txt
+cmake_install.cmake
+Makefile
+*.cmake.stamp
+
+# Compiler intermediates
+*.obj
+*.o
+*.pdb
+*.ilk
+*.idb
+*.exp
+*.lib
+*.res
+*.tlog
+*.log
+*.tmp
+*.bak
+*.cache
+
+# Final binaries
+*.exe
+*.dll
+
+# OS files
+Thumbs.db
+Desktop.ini

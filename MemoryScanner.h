@@ -54,6 +54,7 @@ public:
         close_process();
         candidates_.clear();
         has_scan_ = false;
+        locked_ = false;
 
         if (pid == 0) {
             return false;
@@ -73,11 +74,30 @@ public:
     void reset() noexcept {
         candidates_.clear();
         has_scan_ = false;
+        locked_ = false;
+    }
+
+    bool is_locked() const noexcept {
+        return locked_;
+    }
+
+    bool lock_to_candidate(size_t index) noexcept {
+        if (index >= candidates_.size()) {
+            return false;
+        }
+
+        const Candidate locked = candidates_[index];
+        candidates_.resize(1);
+        candidates_[0] = locked;
+        has_scan_ = true;
+        locked_ = true;
+        return true;
     }
 
     bool first_scan(double target) noexcept {
         candidates_.clear();
         has_scan_ = false;
+        locked_ = false;
 
         if (process_ == nullptr || !std::isfinite(target)) {
             return false;
@@ -190,6 +210,13 @@ public:
         return true;
     }
 
+    struct BatchWriteResult {
+        size_t matched = 0;
+        size_t succeeded = 0;
+        size_t failed = 0;
+        int firstSucceededIndex = -1;
+    };
+
     bool write_value(int index, double newValue) noexcept {
         if (process_ == nullptr || index < 0 ||
             static_cast<size_t>(index) >= candidates_.size()) {
@@ -224,6 +251,42 @@ public:
 
     // 返回顺序与内部候选顺序完全一致。
     // 读取失败的位置返回 NaN，界面上可显示为“暂时读不到”。
+    BatchWriteResult write_all_equal(
+        double oldValue,
+        double newValue) noexcept {
+        BatchWriteResult result;
+
+        if (process_ == nullptr ||
+            !std::isfinite(oldValue) ||
+            !std::isfinite(newValue)) {
+            return result;
+        }
+
+        for (size_t i = 0; i < candidates_.size(); ++i) {
+            const Candidate& candidate = candidates_[i];
+            const double current = read_value(candidate);
+
+            if (!std::isfinite(current) ||
+                !equals_target(current, oldValue, candidate.type)) {
+                continue;
+            }
+
+            ++result.matched;
+
+            if (write_value(static_cast<int>(i), newValue)) {
+                if (result.firstSucceededIndex < 0) {
+                    result.firstSucceededIndex =
+                        static_cast<int>(i);
+                }
+                ++result.succeeded;
+            } else {
+                ++result.failed;
+            }
+        }
+
+        return result;
+    }
+
     std::vector<double> get_results(
         std::size_t maxCount =
             static_cast<std::size_t>(-1)) const noexcept {
@@ -271,6 +334,7 @@ private:
     HANDLE process_ = nullptr;
     std::vector<Candidate> candidates_;
     bool has_scan_ = false;
+    bool locked_ = false;
 
     static TypeInfo type_info(TypeId type) noexcept {
         switch (type) {

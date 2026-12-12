@@ -33,6 +33,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -50,7 +51,6 @@ constexpr int IDC_SCAN_BUTTON = 1004;
 constexpr int IDC_RESTART = 1005;
 constexpr int IDC_RESULT_LIST = 1006;
 constexpr int IDC_CELL_EDIT = 1007;
-constexpr int IDC_APPLY_MODIFICATION = 1008;
 
 constexpr UINT WM_SCAN_FINISHED = WM_APP + 42;
 constexpr UINT_PTR TIMER_REFRESH_RESULTS = 1;
@@ -72,7 +72,6 @@ HWND g_scanButton = nullptr;
 HWND g_restartButton = nullptr;
 HWND g_resultList = nullptr;
 HWND g_cellEdit = nullptr;
-HWND g_applyButton = nullptr;
 HWND g_hint = nullptr;
 HWND g_status = nullptr;
 
@@ -95,6 +94,11 @@ struct ProcessEntry {
     std::wstring displayName;
     std::wstring executablePath;
     int iconIndex = -1;
+};
+
+struct AggregatedResult {
+    std::wstring text;
+    size_t representativeIndex = 0;
 };
 
 struct ScanCompletion {
@@ -157,7 +161,6 @@ void ApplyAllFonts() {
     ApplyFont(g_scanButton);
     ApplyFont(g_restartButton);
     ApplyFont(g_resultList);
-    ApplyFont(g_applyButton);
     ApplyFont(g_hint);
     ApplyFont(g_status);
 }
@@ -169,7 +172,6 @@ void SetScanControlsEnabled(bool enabled) {
     EnableWindow(g_scanButton, value);
     EnableWindow(g_restartButton, value);
     EnableWindow(g_resultList, value);
-    EnableWindow(g_applyButton, value);
 }
 
 void RecreateUiFont() {
@@ -262,6 +264,8 @@ void FinishCellEdit(bool commit) {
     }
 }
 
+void ApplyModifications(HWND owner, int onlyRow = -1);
+
 LRESULT CALLBACK CellEditProc(
     HWND edit,
     UINT message,
@@ -269,7 +273,11 @@ LRESULT CALLBACK CellEditProc(
     LPARAM lParam) {
     if (message == WM_KEYDOWN) {
         if (wParam == VK_RETURN) {
+            const int editedRow = g_cellEditRow;
             FinishCellEdit(true);
+            if (editedRow >= 0) {
+                ApplyModifications(g_mainWindow, editedRow);
+            }
             return 0;
         }
         if (wParam == VK_ESCAPE) {
@@ -279,7 +287,13 @@ LRESULT CALLBACK CellEditProc(
     }
 
     if (message == WM_KILLFOCUS) {
-        FinishCellEdit(true);
+        if (g_cellEdit != nullptr) {
+            const int editedRow = g_cellEditRow;
+            FinishCellEdit(true);
+            if (editedRow >= 0) {
+                ApplyModifications(g_mainWindow, editedRow);
+            }
+        }
         return 0;
     }
 
@@ -315,7 +329,7 @@ void BeginCellEdit(int row, int subItem) {
     ListView_GetItemText(
         g_resultList,
         row,
-        subItem,
+        0,
         currentText,
         static_cast<int>(std::size(currentText)));
 
@@ -362,23 +376,42 @@ void BeginCellEdit(int row, int subItem) {
     SetFocus(edit);
 }
 
-size_t PopulateResultList(
+std::vector<AggregatedResult> BuildAggregatedResults(
     const std::vector<double>& results) {
-    FinishCellEdit(true);
+    std::vector<AggregatedResult> groups;
+    std::unordered_map<std::wstring, size_t> seen;
+
+    for (size_t i = 0; i < results.size(); ++i) {
+        const std::wstring text =
+            FormatResultValue(results[i]);
+
+        if (seen.find(text) != seen.end()) {
+            continue;
+        }
+
+        seen.emplace(text, groups.size());
+        groups.push_back({text, i});
+    }
+
+    return groups;
+}
+
+size_t PopulateAggregatedResults(
+    const std::vector<AggregatedResult>& groups) {
+    FinishCellEdit(false);
     ClearResultList();
 
     const size_t visibleCount =
-        std::min<size_t>(results.size(), 50);
+        std::min<size_t>(groups.size(), 50);
 
     for (size_t i = 0; i < visibleCount; ++i) {
-        const std::wstring valueText =
-            FormatResultValue(results[i]);
-
         LVITEMW item{};
         item.mask = LVIF_TEXT | LVIF_PARAM;
         item.iItem = static_cast<int>(i);
-        item.pszText = const_cast<LPWSTR>(valueText.c_str());
-        item.lParam = static_cast<LPARAM>(i);
+        item.pszText = const_cast<LPWSTR>(
+            groups[i].text.c_str());
+        item.lParam = static_cast<LPARAM>(
+            groups[i].representativeIndex);
 
         const int row = ListView_InsertItem(
             g_resultList,
@@ -393,50 +426,75 @@ size_t PopulateResultList(
         }
     }
 
-    return results.size();
+    return groups.size();
+}
+
+size_t PopulateResultList(
+    const std::vector<double>& results) {
+    const std::vector<AggregatedResult> groups =
+        BuildAggregatedResults(results);
+    return PopulateAggregatedResults(groups);
+}
+
+bool ListMatchesAggregatedResults(
+    const std::vector<AggregatedResult>& groups) {
+    const size_t visibleCount =
+        std::min<size_t>(groups.size(), 50);
+
+    if (ListView_GetItemCount(g_resultList) !=
+        static_cast<int>(visibleCount)) {
+        return false;
+    }
+
+    for (size_t i = 0; i < visibleCount; ++i) {
+        LVITEMW item{};
+        item.mask = LVIF_PARAM;
+        item.iItem = static_cast<int>(i);
+
+        if (!ListView_GetItem(g_resultList, &item) ||
+            item.lParam !=
+                static_cast<LPARAM>(
+                    groups[i].representativeIndex)) {
+            return false;
+        }
+
+        wchar_t text[512]{};
+        ListView_GetItemText(
+            g_resultList,
+            static_cast<int>(i),
+            0,
+            text,
+            static_cast<int>(std::size(text)));
+
+        if (groups[i].text != text) {
+            return false;
+        }
+    }
+
+    return true;
 }
 
 void RefreshCurrentValues() {
     if (g_scanInProgress ||
         !g_scanStarted ||
-        g_resultList == nullptr) {
+        g_resultList == nullptr ||
+        g_cellEdit != nullptr) {
         return;
     }
 
     const std::vector<double> values =
-        g_scanner.get_results(50);
+        g_scanner.get_results();
+    const std::vector<AggregatedResult> groups =
+        BuildAggregatedResults(values);
 
-    const int rowCount =
-        ListView_GetItemCount(g_resultList);
-
-    for (int row = 0; row < rowCount; ++row) {
-        LVITEMW item{};
-        item.mask = LVIF_PARAM;
-        item.iItem = row;
-
-        if (!ListView_GetItem(g_resultList, &item)) {
-            continue;
-        }
-
-        const int candidateIndex =
-            static_cast<int>(item.lParam);
-
-        if (candidateIndex < 0 ||
-            static_cast<size_t>(candidateIndex) >=
-                values.size()) {
-            continue;
-        }
-
-        const std::wstring valueText =
-            FormatResultValue(
-                values[static_cast<size_t>(candidateIndex)]);
-
-        ListView_SetItemText(
-            g_resultList,
-            row,
-            0,
-            const_cast<LPWSTR>(valueText.c_str()));
+    if (ListMatchesAggregatedResults(groups)) {
+        return;
     }
+
+    SendMessageW(g_resultList, WM_SETREDRAW, FALSE, 0);
+    PopulateAggregatedResults(groups);
+    SendMessageW(g_resultList, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(g_resultList, nullptr, TRUE);
 }
 
 void ClearScanValue(LPCWSTR placeholder) {
@@ -485,26 +543,27 @@ bool TryReadNumber(HWND edit, double& value) {
     return TryParseNumberText(buffer, value);
 }
 
-void ApplyModifications(HWND owner) {
-    if (g_scanInProgress) {
+void ApplyModifications(HWND owner, int onlyRow) {
+    if (g_scanInProgress || g_resultList == nullptr) {
         return;
     }
 
     FinishCellEdit(true);
 
-    if (g_resultList == nullptr) {
+    const int rowCount = ListView_GetItemCount(g_resultList);
+    const int firstRow = onlyRow >= 0 ? onlyRow : 0;
+    const int lastRow = onlyRow >= 0 ? onlyRow : rowCount - 1;
+
+    if (firstRow < 0 || firstRow >= rowCount) {
         return;
     }
 
-    int pendingCount = 0;
-    int successCount = 0;
-    int failedCount = 0;
-    int invalidCount = 0;
-    bool invalidMessageShown = false;
+    bool foundPendingEdit = false;
+    int appliedRows = 0;
+    int failedRows = 0;
+    int invalidRows = 0;
 
-    for (int row = ListView_GetItemCount(g_resultList) - 1;
-         row >= 0;
-         --row) {
+    for (int row = firstRow; row <= lastRow; ++row) {
         wchar_t newValueText[512]{};
         ListView_GetItemText(
             g_resultList,
@@ -517,73 +576,138 @@ void ApplyModifications(HWND owner) {
             continue;
         }
 
-        ++pendingCount;
+        foundPendingEdit = true;
 
         double newValue = 0.0;
         if (!TryParseNumberText(newValueText, newValue)) {
-            ++invalidCount;
-            if (!invalidMessageShown) {
-                MessageBoxW(
-                    owner,
-                    L"“修改为”列中有无效数字，请重新输入。",
-                    L"简易修改器",
-                    MB_OK | MB_ICONINFORMATION);
-                invalidMessageShown = true;
-            }
-            continue;
-        }
-
-        LVITEMW item{};
-        item.mask = LVIF_PARAM;
-        item.iItem = row;
-        if (!ListView_GetItem(g_resultList, &item)) {
-            continue;
-        }
-
-        const int candidateIndex =
-            static_cast<int>(item.lParam);
-
-        if (!g_scanner.write_value(candidateIndex, newValue)) {
-            ++failedCount;
+            ++invalidRows;
+            ListView_SetItemText(
+                g_resultList,
+                row,
+                1,
+                const_cast<LPWSTR>(L""));
             MessageBoxW(
                 owner,
-                L"修改失败，地址可能已失效",
+                L"请输入一个有效的数字。",
                 L"简易修改器",
-                MB_OK | MB_ICONWARNING);
-            ListView_DeleteItem(g_resultList, row);
+                MB_OK | MB_ICONINFORMATION);
             continue;
         }
 
-        ListView_SetItemText(
-            g_resultList,
-            row,
-            1,
-            const_cast<LPWSTR>(L""));
+        try {
+            LVITEMW item{};
+            item.mask = LVIF_PARAM;
+            item.iItem = row;
 
-        ++successCount;
+            if (!ListView_GetItem(g_resultList, &item)) {
+                ++failedRows;
+                continue;
+            }
+
+            const int candidateIndex =
+                static_cast<int>(item.lParam);
+            const std::vector<double> currentValues =
+                g_scanner.get_results();
+
+            if (candidateIndex < 0 ||
+                static_cast<size_t>(candidateIndex) >=
+                    currentValues.size() ||
+                !std::isfinite(
+                    currentValues[
+                        static_cast<size_t>(candidateIndex)])) {
+                ++failedRows;
+                ListView_SetItemText(
+                    g_resultList,
+                    row,
+                    1,
+                    const_cast<LPWSTR>(L""));
+                RefreshCurrentValues();
+                MessageBoxW(
+                    owner,
+                    L"修改失败，该数据可能已失效",
+                    L"简易修改器",
+                    MB_OK | MB_ICONWARNING);
+                continue;
+            }
+
+            const double oldValue =
+                currentValues[
+                    static_cast<size_t>(candidateIndex)];
+
+            const MemoryScanner::BatchWriteResult result =
+                g_scanner.write_all_equal(oldValue, newValue);
+
+            if (result.succeeded == 0) {
+                ++failedRows;
+                ListView_SetItemText(
+                    g_resultList,
+                    row,
+                    1,
+                    const_cast<LPWSTR>(L""));
+                RefreshCurrentValues();
+                MessageBoxW(
+                    owner,
+                    L"修改失败，该数据可能已失效",
+                    L"简易修改器",
+                    MB_OK | MB_ICONWARNING);
+                continue;
+            }
+
+            ++appliedRows;
+
+            if (result.firstSucceededIndex >= 0) {
+                g_scanner.lock_to_candidate(
+                    static_cast<size_t>(
+                        result.firstSucceededIndex));
+            }
+
+            ListView_SetItemText(
+                g_resultList,
+                row,
+                1,
+                const_cast<LPWSTR>(L""));
+            RefreshCurrentValues();
+
+            if (result.failed > 0) {
+                ++failedRows;
+                MessageBoxW(
+                    owner,
+                    L"部分相同数值项修改失败，可能已失效。",
+                    L"简易修改器",
+                    MB_OK | MB_ICONWARNING);
+            }
+        } catch (...) {
+            ++failedRows;
+            ListView_SetItemText(
+                g_resultList,
+                row,
+                1,
+                const_cast<LPWSTR>(L""));
+            MessageBoxW(
+                owner,
+                L"修改失败，该数据可能已失效",
+                L"简易修改器",
+                MB_OK | MB_ICONWARNING);
+        }
     }
 
-    if (pendingCount == 0) {
-        SetStatusText(L"没有需要应用的修改。");
+    if (!foundPendingEdit) {
+        if (onlyRow < 0) {
+            SetStatusText(L"没有需要应用的修改。");
+        }
         return;
     }
 
-    if (invalidCount > 0) {
+    if (onlyRow < 0) {
         SetStatusText(
-            L"请修正无效数字后再应用。成功 " +
-            std::to_wstring(successCount) +
-            L" 条，失败 " +
-            std::to_wstring(failedCount) +
-            L" 条。");
-        return;
+            L"批量修改完成：成功 " +
+            std::to_wstring(appliedRows) +
+            L" 行，失败 " +
+            std::to_wstring(failedRows + invalidRows) +
+            L" 行。");
+    } else if (appliedRows > 0) {
+        SetStatusText(L"修改成功，已固定当前数值。");
     }
-
-    SetStatusText(
-        L"应用完成：成功 " +
-        std::to_wstring(successCount) +
-        L" 条，失败 " +
-        std::to_wstring(failedCount) +
-        L" 条。");
 }
 
 void ShowInvalidNumberMessage(HWND owner) {
@@ -616,6 +740,11 @@ void StartBackgroundScan(HWND owner) {
     }
 
     FinishCellEdit(true);
+
+    if (g_scanner.is_locked()) {
+        g_scanner.reset();
+        g_scanStarted = false;
+    }
 
     g_scanInProgress = true;
     g_scanWasFirst = !g_scanStarted;
@@ -1547,7 +1676,7 @@ void CreateControls(HWND window) {
         L"",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP |
             LVS_REPORT | LVS_SINGLESEL |
-            LVS_SHOWSELALWAYS | LVS_EDITLABELS,
+            LVS_SHOWSELALWAYS,
         0,
         0,
         0,
@@ -1585,21 +1714,6 @@ void CreateControls(HWND window) {
         g_resultList,
         1,
         &newValueColumn);
-
-    g_applyButton = CreateWindowExW(
-        0,
-        L"BUTTON",
-        L"应用修改",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-        0,
-        0,
-        0,
-        0,
-        window,
-        reinterpret_cast<HMENU>(
-            static_cast<INT_PTR>(IDC_APPLY_MODIFICATION)),
-        g_instance,
-        nullptr);
 
     g_hint = CreateWindowExW(
         0,
@@ -1715,16 +1829,10 @@ void LayoutControls(HWND window) {
         hintY + hintHeight + Scale(4);
     const int listWidth =
         client.right - margin * 2;
-    const int applyButtonHeight = Scale(28);
-    const int applyButtonGap = Scale(6);
     const int contentBottom =
         client.bottom - statusHeight - Scale(8);
-    const int applyButtonY =
-        contentBottom - applyButtonHeight;
-    const int listBottom =
-        applyButtonY - applyButtonGap;
     const int listHeight =
-        std::max(Scale(90), listBottom - listY);
+        std::max(Scale(90), contentBottom - listY);
 
     MoveWindow(
         g_resultList,
@@ -1744,14 +1852,6 @@ void LayoutControls(HWND window) {
         g_resultList,
         1,
         columnWidth);
-
-    MoveWindow(
-        g_applyButton,
-        margin,
-        applyButtonY,
-        Scale(100),
-        applyButtonHeight,
-        TRUE);
 
     MoveWindow(
         g_status,
@@ -1810,12 +1910,6 @@ LRESULT CALLBACK MainWindowProc(
             }
         }
 
-        // LVS_EDITLABELS 默认只能编辑第一列。
-        // 这里取消系统默认编辑，统一使用第二列的自定义编辑框。
-        if (header->hwndFrom == g_resultList &&
-            header->code == LVN_BEGINLABELEDIT) {
-            return TRUE;
-        }
         break;
     }
 
@@ -1831,12 +1925,6 @@ LRESULT CALLBACK MainWindowProc(
         if (LOWORD(wParam) == IDC_SCAN_BUTTON &&
             HIWORD(wParam) == BN_CLICKED) {
             StartBackgroundScan(window);
-            return 0;
-        }
-
-        if (LOWORD(wParam) == IDC_APPLY_MODIFICATION &&
-            HIWORD(wParam) == BN_CLICKED) {
-            ApplyModifications(window);
             return 0;
         }
 
